@@ -7,6 +7,7 @@ const jsexecute = require('./jsexecute');
 const environment = require('./environment');
 const {StackOpcode, InputOpcode, InputType} = require('./enums.js');
 const oldCompilerCompatibility = require('./old-compiler-compatibility.js');
+const Sampler = require('../engine/tw-sampler.js');
 
 // These imports are used by jsdoc comments but eslint doesn't know that
 /* eslint-disable no-unused-vars */
@@ -22,9 +23,6 @@ const {
 /**
  * @fileoverview Convert intermediate representations to JavaScript functions.
  */
-
-/* eslint-disable max-len */
-/* eslint-disable prefer-template */
 
 const sanitize = string => {
     if (typeof string !== 'string') {
@@ -120,11 +118,23 @@ class JSGenerator {
         this.localVariables = new VariablePool('a');
         this._setupVariablesPool = new VariablePool('b');
         this._setupVariables = {};
+        this.usesTemporaryLocal = false;
 
         this.descendedIntoModulo = false;
         this.isInHat = false;
 
         this.debug = this.target.runtime.debug;
+
+        const sampler = this.target.runtime.sampler;
+        /**
+         * The current sampler, iff sampling is enabled.
+         * @type {import('../engine/tw-sampler.js')|null}
+         */
+        this.sampler = sampler.enableCommands ? sampler : null;
+        /**
+         * ID of the current command block being sampled.
+         */
+        this.currentSamplerLocation = -1;
 
         this.oldCompilerStub = new oldCompilerCompatibility.JSGeneratorStub(this);
     }
@@ -184,10 +194,11 @@ class JSGenerator {
             if (node.target.isAlwaysType(InputType.BOOLEAN)) {
                 return `(+${this.descendInput(node.target)})`;
             }
+            this.usesTemporaryLocal = true;
             if (node.target.isAlwaysType(InputType.NUMBER_OR_NAN)) {
-                return `toNotNaN(${this.descendInput(node.target)})`;
+                return `((t = ${this.descendInput(node.target)}) === t ? t : 0)`;
             }
-            return `toNotNaN(+${this.descendInput(node.target)})`;
+            return `((t = +${this.descendInput(node.target)}) === t ? t : 0)`;
         case InputOpcode.CAST_NUMBER_OR_NAN:
             return `(+${this.descendInput(node.target)})`;
         case InputOpcode.CAST_NUMBER_INDEX:
@@ -229,24 +240,24 @@ class JSGenerator {
             return `runtime.ioDevices.keyboard.getKeyIsDown(${this.descendInput(node.key)})`;
 
         case InputOpcode.LIST_CONTAINS:
-            return `listContains(${this.referenceVariable(node.list)}, ${this.descendInput(node.item)})`;
+            return `listContains(${this.referenceList(node.list)}, ${this.descendInput(node.item)})`;
         case InputOpcode.LIST_CONTENTS:
-            return `listContents(${this.referenceVariable(node.list)})`;
+            return `listContents(${this.referenceList(node.list)})`;
         case InputOpcode.LIST_GET: {
             if (environment.supportsNullishCoalescing) {
                 if (node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
-                    return `(${this.referenceVariable(node.list)}.value[${this.descendInput(node.index.toType(InputType.NUMBER_INDEX))} - 1] ?? "")`;
+                    return `(${this.referenceList(node.list)}[${this.descendInput(node.index.toType(InputType.NUMBER_INDEX))} - 1] ?? "")`;
                 }
                 if (node.index.isConstant('last')) {
-                    return `(${this.referenceVariable(node.list)}.value[${this.referenceVariable(node.list)}.value.length - 1] ?? "")`;
+                    return `(${this.referenceList(node.list)}[${this.referenceList(node.list)}.length - 1] ?? "")`;
                 }
             }
-            return `listGet(${this.referenceVariable(node.list)}.value, ${this.descendInput(node.index)})`;
+            return `listGet(${this.referenceList(node.list)}, ${this.descendInput(node.index)})`;
         }
         case InputOpcode.LIST_INDEX_OF:
-            return `listIndexOf(${this.referenceVariable(node.list)}, ${this.descendInput(node.item)})`;
+            return `(listFind(${this.referenceList(node.list)}, ${this.descendInput(node.item)}) + 1)`;
         case InputOpcode.LIST_LENGTH:
-            return `${this.referenceVariable(node.list)}.value.length`;
+            return `${this.referenceList(node.list)}.length`;
 
         case InputOpcode.LOOKS_SIZE_GET:
             return 'Math.round(target.size)';
@@ -675,21 +686,18 @@ class JSGenerator {
             break;
 
         case StackOpcode.LIST_ADD: {
-            const list = this.referenceVariable(node.list);
-            this.source += `${list}.value.push(${this.descendInput(node.item)});\n`;
-            this.source += `${list}._monitorUpToDate = false;\n`;
+            const list = this.referenceList(node.list);
+            this.source += `${list}.push(${this.descendInput(node.item)});\n`;
             break;
         }
         case StackOpcode.LIST_DELETE: {
-            const list = this.referenceVariable(node.list);
+            const list = this.referenceList(node.list);
             if (node.index.isConstant('last')) {
-                this.source += `${list}.value.pop();\n`;
-                this.source += `${list}._monitorUpToDate = false;\n`;
+                this.source += `${list}.pop();\n`;
                 break;
             }
             if (node.index.isConstant(1)) {
-                this.source += `${list}.value.shift();\n`;
-                this.source += `${list}._monitorUpToDate = false;\n`;
+                this.source += `${list}.shift();\n`;
                 break;
             }
             // do not need a special case for all as that is handled in IR generation (list.deleteAll)
@@ -697,24 +705,23 @@ class JSGenerator {
             break;
         }
         case StackOpcode.LIST_DELETE_ALL:
-            this.source += `${this.referenceVariable(node.list)}.value = [];\n`;
+            this.source += `${this.referenceList(node.list)}.length = 0;\n`;
             break;
         case StackOpcode.LIST_HIDE:
             this.source += `runtime.monitorBlocks.changeBlock({ id: "${sanitize(node.list.id)}", element: "checkbox", value: false }, runtime);\n`;
             break;
         case StackOpcode.LIST_INSERT: {
-            const list = this.referenceVariable(node.list);
+            const list = this.referenceList(node.list);
             const item = this.descendInput(node.item);
             if (node.index.isConstant(1)) {
-                this.source += `${list}.value.unshift(${item});\n`;
-                this.source += `${list}._monitorUpToDate = false;\n`;
+                this.source += `${list}.unshift(${item});\n`;
                 break;
             }
             this.source += `listInsert(${list}, ${this.descendInput(node.index)}, ${item});\n`;
             break;
         }
         case StackOpcode.LIST_REPLACE:
-            this.source += `listReplace(${this.referenceVariable(node.list)}, ${this.descendInput(node.index)}, ${this.descendInput(node.item)});\n`;
+            this.source += `listReplace(${this.referenceList(node.list)}, ${this.descendInput(node.index)}, ${this.descendInput(node.item)});\n`;
             break;
         case StackOpcode.LIST_SHOW:
             this.source += `runtime.monitorBlocks.changeBlock({ id: "${sanitize(node.list.id)}", element: "checkbox", value: true }, runtime);\n`;
@@ -966,10 +973,26 @@ class JSGenerator {
         // TODO: allow if/else to inherit values
         this.pushFrame(frame);
 
+        const parentSamplerLocation = this.currentSamplerLocation;
+
         for (let i = 0; i < stack.blocks.length; i++) {
             frame.isLastBlock = i === stack.blocks.length - 1;
-            this.descendStackedBlock(stack.blocks[i]);
+            const block = stack.blocks[i];
+
+            if (this.sampler && block.blockId) {
+                const originalTargetId = this.target.sprite.clones[0].id;
+                this.currentSamplerLocation = this.sampler.blockToLocation(originalTargetId, block.blockId);
+                this.source += `pc[0] = ${this.currentSamplerLocation};\n`;
+            }
+
+            this.descendStackedBlock(block);
         }
+
+        // Attribute the loop condition and yield back to the loop block itself.
+        if (this.sampler && frame.isLoop) {
+            this.source += `pc[0] = ${parentSamplerLocation};\n`;
+        }
+        this.currentSamplerLocation = parentSamplerLocation;
 
         // Leaving a stack -- any assumptions made in the current stack do not apply outside of it
         // TODO: in if/else this might create an extra unused object
@@ -999,6 +1022,18 @@ class JSGenerator {
     }
 
     /**
+     * Reference a ListSpecializedVariable's inner array
+     * @param {*} list
+     * @returns {string}
+     */
+    referenceList (list) {
+        if (list.scope === 'target') {
+            return this.evaluateOnce(`target.variables["${sanitize(list.id)}"]._value`);
+        }
+        return this.evaluateOnce(`stage.variables["${sanitize(list.id)}"]._value`);
+    }
+
+    /**
      * @param {string} source
      * @returns {string}
      */
@@ -1013,10 +1048,10 @@ class JSGenerator {
 
     retire () {
         // After running retire() (sets thread status and cleans up some unused data), we need to return to the event loop.
-        // When in a procedure, return will only send us back to the previous procedure, so instead we yield back to the sequencer.
-        // Outside of a procedure, return will correctly bring us back to the sequencer.
+        // In procedures return just goes back 1 layer of the stack, so instead we throw a magic value that the runtime will
+        // know to ignore.
         if (this.isProcedure) {
-            this.source += 'retire(); yield;\n';
+            this.source += `retire(); throw ${jsexecute.RETIRE_MAGIC};\n`;
         } else {
             this.source += 'retire(); return;\n';
         }
@@ -1037,6 +1072,9 @@ class JSGenerator {
         if (!this.isWarp) {
             this.source += 'yield;\n';
             this.yielded();
+            if (this.sampler) {
+                this.source += `pc[0] = ${this.currentSamplerLocation};\n`;
+            }
         }
     }
 
@@ -1045,11 +1083,17 @@ class JSGenerator {
      */
     yieldStuckOrNotWarp () {
         if (this.isWarp) {
+            if (this.sampler) {
+                this.source += `pc[0] = ${Sampler.WARP_TIMER};\n`;
+            }
             this.source += 'if (isStuck()) yield;\n';
         } else {
             this.source += 'yield;\n';
         }
         this.yielded();
+        if (this.sampler) {
+            this.source += `pc[0] = ${this.currentSamplerLocation};\n`;
+        }
     }
 
     yielded () {
@@ -1142,6 +1186,9 @@ class JSGenerator {
         script += 'const target = thread.target; ';
         script += 'const runtime = target.runtime; ';
         script += 'const stage = runtime.getTargetForStage();\n';
+        if (this.sampler) {
+            script += 'const pc = runtime.sampler.pc;\n';
+        }
         for (const varValue of Object.keys(this._setupVariables)) {
             const varName = this._setupVariables[varValue];
             script += `const ${varName} = ${varValue};\n`;
@@ -1164,6 +1211,10 @@ class JSGenerator {
             script += args.join(',');
         }
         script += ') {\n';
+
+        if (this.usesTemporaryLocal) {
+            script += 'let t;\n';
+        }
 
         script += this.source;
 
