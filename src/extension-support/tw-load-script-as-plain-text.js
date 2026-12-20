@@ -3,7 +3,10 @@
 module.exports.pitch = function (request) {
     this.cacheable(false);
     const callback = this.async();
-    const {EntryPlugin} = this._compiler.webpack;
+    // Webpack 5 exposes EntryPlugin on the compiler. Webpack 4 does not.
+    // Keep compatibility with consumers that still build scratch-gui on Webpack 4.
+    const webpack = this._compiler.webpack || require('webpack');
+    const EntryPlugin = webpack.EntryPlugin || require('webpack/lib/EntryPlugin');
     const compiler = this._compilation.createChildCompiler('extension worker', {
         filename: 'tw-extension-worker.js'
     });
